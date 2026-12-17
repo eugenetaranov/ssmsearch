@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"ssmsearch/internal/cache"
 	"ssmsearch/internal/output"
@@ -70,8 +71,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  ssmsearch -w /path value  Write/update parameter value\n")
 		fmt.Fprintf(os.Stderr, "  ssmsearch -w /path        Prompt for value interactively\n")
 		fmt.Fprintf(os.Stderr, "  echo val | ssmsearch -w /path  Write value from stdin\n")
-		fmt.Fprintf(os.Stderr, "  ssmsearch -v              Show version\n")
-		fmt.Fprintf(os.Stderr, "  ssmsearch -update         Update to the latest release\n")
+		fmt.Fprintf(os.Stderr, "  ssmsearch version         Show version and check for a newer release (also -v)\n")
+		fmt.Fprintf(os.Stderr, "  ssmsearch version up      Update to the latest release (also -update)\n")
 		fmt.Fprintf(os.Stderr, "\nFlags:\n")
 		flag.PrintDefaults()
 	}
@@ -81,12 +82,25 @@ func main() {
 
 	// Version
 	if *showVersion {
-		fmt.Printf("ssmsearch %s (commit: %s)\n", version, gitCommit)
+		printVersion(false)
 		os.Exit(0)
 	}
 
 	// Collect search terms from positional args
 	searchTerms := flag.Args()
+
+	// "version" and "version up" are commands, not search terms, and never
+	// touch AWS. Use -s to search for the literal term.
+	if flag.NFlag() == 0 && len(searchTerms) > 0 && searchTerms[0] == "version" {
+		switch {
+		case len(searchTerms) == 1:
+			printVersion(true)
+			os.Exit(0)
+		case len(searchTerms) == 2 && (searchTerms[1] == "up" || searchTerms[1] == "update"):
+			*selfUpdate = true
+			searchTerms = nil
+		}
+	}
 
 	format, ok := output.ParseFormat(*outFormat)
 	if !ok {
@@ -283,6 +297,29 @@ func main() {
 	} else if err := output.Write(os.Stdout, params, format, *listAll); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
+	}
+}
+
+// printVersion prints the running version and, when checkLatest is set,
+// whether a newer release is available.
+func printVersion(checkLatest bool) {
+	fmt.Printf("ssmsearch %s (commit: %s)\n", version, gitCommit)
+	if !checkLatest {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sp := spinner.Start("Checking latest release...")
+	latest, err := update.Latest(ctx)
+	sp.Stop()
+	switch {
+	case err != nil:
+		fmt.Fprintf(os.Stderr, "Could not check latest release: %v\n", err)
+	case update.IsNewer(version, latest):
+		fmt.Printf("Update available: %s (run: ssmsearch version up)\n", latest)
+	default:
+		fmt.Println("Up to date")
 	}
 }
 

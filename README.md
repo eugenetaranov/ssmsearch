@@ -67,8 +67,9 @@ ssmsearch -r
 ssmsearch -s -r term   # refresh and search
 
 # Show version / update to the latest release
-ssmsearch -v
-ssmsearch -update
+ssmsearch version      # version + whether a newer release exists (-v: version only)
+ssmsearch version up   # self-update (same as -update)
+ssmsearch -s version   # search for the literal term "version"
 ```
 
 `-o json` and `-o yaml` produce a flat map of parameter name to value:
