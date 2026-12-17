@@ -1,14 +1,30 @@
 package cache
 
 import (
-	"bufio"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
-// Cache handles local caching of SSM parameter keys.
+// SecureString is the SSM type whose values are never written to disk.
+const SecureString = "SecureString"
+
+const fileVersion = 2
+
+// Entry is a cached SSM parameter. Value is always empty for SecureString.
+type Entry struct {
+	Name  string `json:"name"`
+	Type  string `json:"type"`
+	Value string `json:"value,omitempty"`
+}
+
+type file struct {
+	Version int     `json:"version"`
+	Params  []Entry `json:"params"`
+}
+
+// Cache handles local caching of SSM parameters.
 type Cache struct {
 	dir string
 }
@@ -28,73 +44,84 @@ func New() (*Cache, error) {
 	return &Cache{dir: dir}, nil
 }
 
-// Path returns the path to the cache file for the given account ID.
-func (c *Cache) Path(accountID string) string {
+// Path returns the path to the cache file for the given account and region.
+func (c *Cache) Path(accountID, region string) string {
+	return filepath.Join(c.dir, accountID+"-"+region+".json")
+}
+
+// legacyPath is the names-only cache written by older versions.
+func (c *Cache) legacyPath(accountID string) string {
 	return filepath.Join(c.dir, accountID+".cache")
 }
 
-// Load reads parameter keys from the cache file.
-func (c *Cache) Load(accountID string) ([]string, error) {
-	path := c.Path(accountID)
-
-	f, err := os.Open(path)
+// Load reads parameters from the cache file.
+func (c *Cache) Load(accountID, region string) ([]Entry, error) {
+	data, err := os.ReadFile(c.Path(accountID, region))
 	if err != nil {
 		return nil, fmt.Errorf("failed to open cache file: %w", err)
 	}
-	defer func() { _ = f.Close() }()
 
-	var keys []string
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line != "" {
-			keys = append(keys, line)
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
+	var f file
+	if err := json.Unmarshal(data, &f); err != nil {
 		return nil, fmt.Errorf("failed to read cache file: %w", err)
 	}
-
-	return keys, nil
+	if f.Version != fileVersion {
+		return nil, fmt.Errorf("unsupported cache file version %d", f.Version)
+	}
+	return f.Params, nil
 }
 
-// Save writes parameter keys to the cache file.
-func (c *Cache) Save(accountID string, keys []string) error {
-	path := c.Path(accountID)
-
-	f, err := os.Create(path)
-	if err != nil {
-		return fmt.Errorf("failed to create cache file: %w", err)
+// Save writes parameters to the cache file, dropping SecureString values.
+func (c *Cache) Save(accountID, region string, entries []Entry) error {
+	f := file{Version: fileVersion, Params: make([]Entry, len(entries))}
+	for i, e := range entries {
+		if e.Type == SecureString {
+			e.Value = ""
+		}
+		f.Params[i] = e
 	}
-	defer func() { _ = f.Close() }()
 
-	w := bufio.NewWriter(f)
-	for _, key := range keys {
-		if _, err := w.WriteString(key + "\n"); err != nil {
-			return fmt.Errorf("failed to write to cache file: %w", err)
+	data, err := json.Marshal(f)
+	if err != nil {
+		return fmt.Errorf("failed to encode cache file: %w", err)
+	}
+
+	// Write to a temp file first so a failed write never leaves a truncated cache.
+	path := c.Path(accountID, region)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return fmt.Errorf("failed to write cache file: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("failed to write cache file: %w", err)
+	}
+
+	_ = os.Remove(c.legacyPath(accountID))
+	return nil
+}
+
+// Remove deletes the cache file for the given account and region.
+func (c *Cache) Remove(accountID, region string) error {
+	for _, path := range []string{c.Path(accountID, region), c.legacyPath(accountID)} {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("failed to remove cache file: %w", err)
 		}
 	}
-
-	if err := w.Flush(); err != nil {
-		return fmt.Errorf("failed to flush cache file: %w", err)
-	}
-
 	return nil
 }
 
-// Remove deletes the cache file for the given account ID.
-func (c *Cache) Remove(accountID string) error {
-	path := c.Path(accountID)
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("failed to remove cache file: %w", err)
-	}
-	return nil
-}
-
-// Exists checks if a cache file exists for the given account ID.
-func (c *Cache) Exists(accountID string) bool {
-	path := c.Path(accountID)
-	_, err := os.Stat(path)
+// Exists checks if a usable cache file exists for the given account and region.
+func (c *Cache) Exists(accountID, region string) bool {
+	_, err := c.Load(accountID, region)
 	return err == nil
+}
+
+// Names returns the parameter names of entries.
+func Names(entries []Entry) []string {
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i] = e.Name
+	}
+	return names
 }

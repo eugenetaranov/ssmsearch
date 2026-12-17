@@ -14,6 +14,11 @@ import (
 type awsClient struct {
 	svc    *ssm.Client
 	stsSvc *sts.Client
+	region string
+}
+
+func (c *awsClient) Region() string {
+	return c.region
 }
 
 func newAWSClient(ctx context.Context, opts ClientOptions) (*awsClient, error) {
@@ -41,6 +46,7 @@ func newAWSClient(ctx context.Context, opts ClientOptions) (*awsClient, error) {
 	return &awsClient{
 		svc:    ssm.NewFromConfig(cfg, ssmOpts...),
 		stsSvc: sts.NewFromConfig(cfg),
+		region: cfg.Region,
 	}, nil
 }
 

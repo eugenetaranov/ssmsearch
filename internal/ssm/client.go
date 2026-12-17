@@ -34,6 +34,8 @@ type ListOptions struct {
 type Client interface {
 	ListParameters(ctx context.Context, opts ListOptions) ([]Parameter, error)
 	GetAccountID(ctx context.Context) (string, error)
+	// Region returns the AWS region the client talks to.
+	Region() string
 	GetParameters(ctx context.Context, names []string, decrypt bool) ([]Parameter, error)
 	PutParameter(ctx context.Context, name, value, paramType string, overwrite bool) error
 }

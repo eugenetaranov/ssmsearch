@@ -12,6 +12,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/ssm v1.56.0
 	github.com/aws/aws-sdk-go-v2/service/sts v1.33.3
 	github.com/charmbracelet/x/ansi v0.11.8
+	go.yaml.in/yaml/v3 v3.0.6
 )
 
 require (

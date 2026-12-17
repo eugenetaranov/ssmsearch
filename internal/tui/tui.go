@@ -18,17 +18,24 @@ import (
 	"ssmsearch/internal/ssm"
 )
 
-// LoadFunc returns all parameter names. When refresh is true it must bypass
-// any cache. progress may be called with status text while loading.
-type LoadFunc func(ctx context.Context, refresh bool, progress func(string)) ([]string, error)
+// LoadFunc returns all parameters to search. SecureString items carry no
+// value. When refresh is true it must bypass any cache. progress may be called
+// with status text while loading.
+type LoadFunc func(ctx context.Context, refresh bool, progress func(string)) ([]search.Item, error)
+
+// LoadSecureFunc returns the decrypted values of the named SecureString
+// parameters, keyed by name.
+type LoadSecureFunc func(ctx context.Context, names []string, progress func(string)) (map[string]string, error)
 
 // Options configures the interactive session.
 type Options struct {
-	Client  ssm.Client
-	Load    LoadFunc
-	Prefix  string // only keys under this path are shown
-	Query   string // initial filter text
-	Decrypt bool
+	Client     ssm.Client
+	Load       LoadFunc
+	LoadSecure LoadSecureFunc
+	Prefix     string       // shown in the header; Load already applies it
+	Query      string       // initial filter text
+	Scope      search.Scope // initial search target; tab cycles it
+	Decrypt    bool
 }
 
 // Run starts the TUI on stderr and blocks until the user quits. It returns
@@ -54,6 +61,7 @@ const valueDebounce = 150 * time.Millisecond
 var (
 	accent    = lipgloss.Color("6")
 	dim       = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	plainSt   = lipgloss.NewStyle()
 	titleSt   = lipgloss.NewStyle().Bold(true).Foreground(accent)
 	selSt     = lipgloss.NewStyle().Reverse(true)
 	matchSt   = lipgloss.NewStyle().Foreground(accent).Bold(true)
@@ -67,10 +75,19 @@ var (
 // Messages.
 type (
 	keysLoadedMsg struct {
-		keys []string
-		err  error
+		items []search.Item
+		err   error
 	}
-	progressMsg   string
+	progressMsg     string
+	secureLoadedMsg struct {
+		seq    int
+		values map[string]string
+		err    error
+	}
+	secureProgressMsg struct {
+		seq  int
+		text string
+	}
 	valueTickMsg  struct{ seq int }
 	valueFetchMsg struct {
 		name  string
@@ -104,8 +121,9 @@ type model struct {
 	loading bool
 	loadMsg string
 
-	keys     []string // all keys under the prefix
-	matches  []string
+	items    []search.Item // all parameters under the prefix
+	matches  []search.Item
+	scope    search.Scope
 	cursor   int
 	offset   int
 	terms    []string
@@ -114,6 +132,12 @@ type model struct {
 	values   map[string]valueEntry
 	fetching map[string]bool
 	valueSeq int
+
+	// SecureString values for value search, loaded on first use.
+	secureLoading bool
+	secureLoaded  bool
+	secureMsg     string
+	secureSeq     int
 
 	status    string
 	statusErr bool
@@ -145,7 +169,8 @@ func newModel(ctx context.Context, opts Options) model {
 		input:    in,
 		spin:     sp,
 		loading:  true,
-		loadMsg:  "Loading parameter names...",
+		loadMsg:  "Loading parameters...",
+		scope:    opts.Scope,
 		values:   make(map[string]valueEntry),
 		fetching: make(map[string]bool),
 	}
@@ -158,8 +183,37 @@ func (m model) Init() tea.Cmd {
 func (m model) loadKeys(refresh bool) tea.Cmd {
 	ctx, load, send := m.ctx, m.opts.Load, m.send
 	return func() tea.Msg {
-		keys, err := load(ctx, refresh, func(s string) { send.Send(progressMsg(s)) })
-		return keysLoadedMsg{keys: keys, err: err}
+		items, err := load(ctx, refresh, func(s string) { send.Send(progressMsg(s)) })
+		return keysLoadedMsg{items: items, err: err}
+	}
+}
+
+// ensureSecure starts loading SecureString values the first time a scope that
+// searches values is active. Until it finishes only String values match.
+func (m *model) ensureSecure() tea.Cmd {
+	if m.scope == search.Keys || !m.opts.Decrypt || m.opts.LoadSecure == nil {
+		return nil
+	}
+	if m.loading || m.secureLoading || m.secureLoaded {
+		return nil
+	}
+	var names []string
+	for _, it := range m.items {
+		if it.Secret {
+			names = append(names, it.Name)
+		}
+	}
+	if len(names) == 0 {
+		m.secureLoaded = true
+		return nil
+	}
+
+	m.secureLoading = true
+	m.secureMsg = "Fetching secrets..."
+	ctx, load, send, seq := m.ctx, m.opts.LoadSecure, m.send, m.secureSeq
+	return func() tea.Msg {
+		values, err := load(ctx, names, func(s string) { send.Send(secureProgressMsg{seq, s}) })
+		return secureLoadedMsg{seq: seq, values: values, err: err}
 	}
 }
 
@@ -188,7 +242,7 @@ func (m model) selected() string {
 	if m.cursor < 0 || m.cursor >= len(m.matches) {
 		return ""
 	}
-	return m.matches[m.cursor]
+	return m.matches[m.cursor].Name
 }
 
 // refilter recomputes matches after the query or key set changed, keeping the
@@ -197,10 +251,10 @@ func (m *model) refilter() tea.Cmd {
 	prev := m.selected()
 	m.terms = strings.Fields(m.input.Value())
 	m.lastTerm = m.input.Value()
-	m.matches = search.Filter(m.keys, m.terms)
+	m.matches = search.FilterItems(m.items, m.terms, m.scope)
 	m.cursor, m.offset = 0, 0
-	for i, k := range m.matches {
-		if k == prev {
+	for i, it := range m.matches {
+		if it.Name == prev {
 			m.cursor = i
 			break
 		}
@@ -277,13 +331,35 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case keysLoadedMsg:
 		m.loading = false
 		if msg.err != nil {
-			if len(m.keys) == 0 {
+			if len(m.items) == 0 {
 				m.err = msg.err
 				return m, tea.Quit
 			}
 			return m, m.setStatus("Refresh failed: "+msg.err.Error(), true)
 		}
-		m.keys = search.ByPrefix(msg.keys, m.opts.Prefix)
+		m.items = msg.items
+		return m, tea.Batch(m.refilter(), m.ensureSecure())
+
+	case secureProgressMsg:
+		if msg.seq == m.secureSeq {
+			m.secureMsg = msg.text
+		}
+		return m, nil
+
+	case secureLoadedMsg:
+		if msg.seq != m.secureSeq {
+			return m, nil
+		}
+		m.secureLoading = false
+		if msg.err != nil {
+			return m, m.setStatus("Loading secrets failed: "+msg.err.Error(), true)
+		}
+		m.secureLoaded = true
+		for i := range m.items {
+			if v, ok := msg.values[m.items[i].Name]; ok {
+				m.items[i].Value = v
+			}
+		}
 		return m, m.refilter()
 
 	case valueTickMsg:
@@ -359,6 +435,9 @@ func (m model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		// Value not loaded yet: fetch it first, then choose.
 		return m, tea.Sequence(m.fetchValue(name), func() tea.Msg { return chooseMsg{name} })
+	case "tab":
+		m.scope = m.scope.Next()
+		return m, tea.Batch(m.refilter(), m.ensureSecure())
 	case "ctrl+y":
 		return m, m.copySelected()
 	case "ctrl+r":
@@ -366,8 +445,11 @@ func (m model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.loading = true
-		m.loadMsg = "Refreshing parameter names..."
+		m.loadMsg = "Refreshing parameters..."
 		m.values = make(map[string]valueEntry)
+		// Drop loaded secrets and ignore any secret load still in flight.
+		m.secureSeq++
+		m.secureLoading, m.secureLoaded = false, false
 		return m, tea.Batch(m.spin.Tick, m.loadKeys(true))
 	}
 

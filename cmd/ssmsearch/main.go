@@ -13,10 +13,12 @@ import (
 	"syscall"
 
 	"ssmsearch/internal/cache"
+	"ssmsearch/internal/output"
 	"ssmsearch/internal/search"
 	"ssmsearch/internal/spinner"
 	"ssmsearch/internal/ssm"
 	"ssmsearch/internal/tui"
+	"ssmsearch/internal/update"
 )
 
 var (
@@ -35,7 +37,11 @@ func main() {
 	copyParam := flag.Bool("cp", false, "copy parameter: -cp src dest1 [dest2 ...]")
 	writeParam := flag.Bool("w", false, "write parameter: -w /path [value]")
 	yes := flag.Bool("y", false, "skip confirmation prompt (use with -w or -cp)")
+	dumpAll := flag.Bool("a", false, "dump all parameters with values")
+	outFormat := flag.String("o", "text", "output format: text, json or yaml")
+	searchIn := flag.String("in", "keys", "search in: keys, values or both")
 	showVersion := flag.Bool("v", false, "show version and exit")
+	selfUpdate := flag.Bool("update", false, "check for a newer release and update")
 
 	// AWS options
 	region := flag.String("region", "", "AWS region")
@@ -47,7 +53,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "ssmsearch - AWS SSM Parameter Store CLI\n\n")
 		fmt.Fprintf(os.Stderr, "Usage:\n")
 		fmt.Fprintf(os.Stderr, "  ssmsearch term1 term2     Search parameters matching all terms (same as -s)\n")
-		fmt.Fprintf(os.Stderr, "  ssmsearch -i [terms]      Interactive search UI\n")
+		fmt.Fprintf(os.Stderr, "  ssmsearch -in values term Search in values (-in keys|values|both)\n")
+		fmt.Fprintf(os.Stderr, "  ssmsearch -i [terms]      Interactive search UI (tab switches keys/values/both)\n")
+		fmt.Fprintf(os.Stderr, "  ssmsearch -a              Dump all parameters with values\n")
+		fmt.Fprintf(os.Stderr, "  ssmsearch -a -o json      Dump as JSON (-o text|json|yaml, also for search and -l)\n")
 		fmt.Fprintf(os.Stderr, "  ssmsearch -l              List all parameters\n")
 		fmt.Fprintf(os.Stderr, "  ssmsearch -l -p /app/     List parameters under /app/\n")
 		fmt.Fprintf(os.Stderr, "  ssmsearch -s term1 term2  Search parameters matching all terms\n")
@@ -62,6 +71,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  ssmsearch -w /path        Prompt for value interactively\n")
 		fmt.Fprintf(os.Stderr, "  echo val | ssmsearch -w /path  Write value from stdin\n")
 		fmt.Fprintf(os.Stderr, "  ssmsearch -v              Show version\n")
+		fmt.Fprintf(os.Stderr, "  ssmsearch -update         Update to the latest release\n")
 		fmt.Fprintf(os.Stderr, "\nFlags:\n")
 		flag.PrintDefaults()
 	}
@@ -77,6 +87,33 @@ func main() {
 
 	// Collect search terms from positional args
 	searchTerms := flag.Args()
+
+	format, ok := output.ParseFormat(*outFormat)
+	if !ok {
+		fmt.Fprintf(os.Stderr, "Error: -o must be text, json or yaml\n")
+		os.Exit(1)
+	}
+	scope, ok := search.ParseScope(*searchIn)
+	if !ok {
+		fmt.Fprintf(os.Stderr, "Error: -in must be keys, values or both\n")
+		os.Exit(1)
+	}
+	if format != output.Text && (*tree || *interactive || *getParam || *copyParam || *writeParam) {
+		fmt.Fprintf(os.Stderr, "Error: -o cannot be used with -t, -i, -g, -cp or -w\n")
+		os.Exit(1)
+	}
+
+	// Validate dump mode takes no terms and no other commands
+	if *dumpAll {
+		if len(searchTerms) > 0 {
+			fmt.Fprintf(os.Stderr, "Error: -a takes no search terms (use -p to limit the path)\n")
+			os.Exit(1)
+		}
+		if *listAll || *searchMode || *tree || *interactive || *getParam || *copyParam || *writeParam {
+			fmt.Fprintf(os.Stderr, "Error: -a cannot be used with other commands\n")
+			os.Exit(1)
+		}
+	}
 
 	// Validate search mode requires terms
 	if *searchMode && len(searchTerms) == 0 {
@@ -128,8 +165,10 @@ func main() {
 		}
 	}
 
-	noCommand := !*listAll && !*searchMode && !*tree && !*copyParam && !*writeParam && !*getParam
+	noCommand := !*listAll && !*searchMode && !*tree && !*copyParam && !*writeParam && !*getParam && !*dumpAll
 	switch {
+	case *selfUpdate:
+		// Handled below, needs no command
 	case *interactive:
 		if !noCommand {
 			fmt.Fprintf(os.Stderr, "Error: -i cannot be used with other commands\n")
@@ -154,6 +193,14 @@ func main() {
 		cancel()
 	}()
 
+	if *selfUpdate {
+		if err := runUpdate(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
 	// Create SSM client
 	client, err := ssm.NewClient(ctx, ssm.ClientOptions{
 		Region:  *region,
@@ -168,7 +215,7 @@ func main() {
 
 	switch {
 	case *interactive:
-		err = runInteractive(ctx, client, strings.Join(searchTerms, " "), *path, *refresh, *decrypt)
+		err = runInteractive(ctx, client, strings.Join(searchTerms, " "), *path, scope, *refresh, *decrypt)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
@@ -206,13 +253,15 @@ func main() {
 			os.Exit(1)
 		}
 		os.Exit(0)
+	case *dumpAll:
+		params, err = listParams(ctx, client, *path, *decrypt)
 	case *tree && !*searchMode:
-		params, err = listNames(ctx, client, *path)
-	case *listAll && *searchMode:
-		params, err = searchKeysOnly(ctx, client, searchTerms, *path, *refresh)
-	case *listAll:
-		params, err = listNames(ctx, client, *path)
-	case *tree && *searchMode:
+		params, err = listParams(ctx, client, *path, false)
+	case *listAll && !*searchMode:
+		params, err = listParams(ctx, client, *path, false)
+	case *searchMode && scope != search.Keys:
+		params, err = searchValues(ctx, client, searchTerms, *path, scope, *refresh, *decrypt)
+	case *searchMode && (*listAll || *tree):
 		params, err = searchKeysOnly(ctx, client, searchTerms, *path, *refresh)
 	case *searchMode:
 		params, err = searchWithCache(ctx, client, searchTerms, *path, *refresh, *decrypt)
@@ -224,19 +273,41 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
+	if noCommand && !*searchMode {
+		return // refresh only, nothing to print
+	}
 
 	// Output params
 	if *tree {
 		printTree(params, *path)
-	} else if *listAll {
-		for _, p := range params {
-			fmt.Println(p.Name)
-		}
-	} else {
-		for _, p := range params {
-			fmt.Printf("%s %s\n", p.Name, p.Value)
-		}
+	} else if err := output.Write(os.Stdout, params, format, *listAll); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
 	}
+}
+
+// runUpdate replaces the running binary with the latest release, if newer.
+func runUpdate(ctx context.Context) error {
+	sp := spinner.Start("Checking latest release...")
+	defer sp.Stop()
+
+	latest, err := update.Latest(ctx)
+	if err != nil {
+		return err
+	}
+	if !update.IsNewer(version, latest) {
+		sp.Stop()
+		fmt.Printf("ssmsearch %s is up to date (latest: %s)\n", version, latest)
+		return nil
+	}
+
+	path, err := update.Apply(ctx, latest, sp.Update)
+	if err != nil {
+		return fmt.Errorf("update %s -> %s: %w", version, latest, err)
+	}
+	sp.Stop()
+	fmt.Printf("Updated %s: %s -> %s\n", path, version, latest)
+	return nil
 }
 
 type treeNode struct {
@@ -452,22 +523,23 @@ func refreshCache(ctx context.Context, client ssm.Client) error {
 	}
 
 	// Remove existing cache
-	if err := c.Remove(accountID); err != nil {
+	region := client.Region()
+	if err := c.Remove(accountID, region); err != nil {
 		return err
 	}
 
-	keys, err := fetchAllKeys(ctx, client, sp.Update)
+	entries, err := fetchAllEntries(ctx, client, sp.Update)
 	if err != nil {
 		return err
 	}
 
 	// Save to cache
-	if err := c.Save(accountID, keys); err != nil {
+	if err := c.Save(accountID, region, entries); err != nil {
 		return err
 	}
 
 	sp.Stop()
-	fmt.Fprintf(os.Stderr, "Cache refreshed: %d parameters\n", len(keys))
+	fmt.Fprintf(os.Stderr, "Cache refreshed: %d parameters\n", len(entries))
 	return nil
 }
 
@@ -475,12 +547,12 @@ func searchWithCache(ctx context.Context, client ssm.Client, terms []string, pat
 	sp := spinner.Start("Resolving AWS account...")
 	defer sp.Stop()
 
-	keys, err := loadKeys(ctx, client, refresh, sp.Update)
+	entries, err := loadEntries(ctx, client, refresh, sp.Update)
 	if err != nil {
 		return nil, err
 	}
 
-	matchedKeys := search.Filter(search.ByPrefix(keys, pathPrefix), terms)
+	matchedKeys := search.Filter(search.ByPrefix(cache.Names(entries), pathPrefix), terms)
 	if len(matchedKeys) == 0 {
 		return nil, nil
 	}
@@ -490,14 +562,89 @@ func searchWithCache(ctx context.Context, client ssm.Client, terms []string, pat
 	return client.GetParameters(ctx, matchedKeys, decrypt)
 }
 
-// loadKeys returns all parameter names for the current account, from the
-// local cache when present (and refresh is false), otherwise from AWS.
-func loadKeys(ctx context.Context, client ssm.Client, refresh bool, progress func(string)) ([]string, error) {
+// searchValues searches parameter values (or names and values). String values
+// come from the cache; SecureString values are fetched for this run only.
+func searchValues(ctx context.Context, client ssm.Client, terms []string, pathPrefix string, scope search.Scope, refresh, decrypt bool) ([]ssm.Parameter, error) {
+	sp := spinner.Start("Resolving AWS account...")
+	defer sp.Stop()
+
+	entries, err := loadEntries(ctx, client, refresh, sp.Update)
+	if err != nil {
+		return nil, err
+	}
+
+	items := toItems(entries, pathPrefix)
+	if decrypt {
+		secrets, err := loadSecureValues(ctx, client, secretNames(items), sp.Update)
+		if err != nil {
+			return nil, err
+		}
+		for i := range items {
+			if v, ok := secrets[items[i].Name]; ok {
+				items[i].Value = v
+			}
+		}
+	}
+
+	matched := search.FilterItems(items, terms, scope)
+	params := make([]ssm.Parameter, len(matched))
+	for i, it := range matched {
+		params[i] = ssm.Parameter{Name: it.Name, Value: it.Value}
+	}
+	return params, nil
+}
+
+// toItems converts the cached entries under pathPrefix to search items.
+func toItems(entries []cache.Entry, pathPrefix string) []search.Item {
+	var items []search.Item
+	for _, e := range entries {
+		if pathPrefix != "" && pathPrefix != "/" && !strings.HasPrefix(e.Name, pathPrefix) {
+			continue
+		}
+		items = append(items, search.Item{Name: e.Name, Value: e.Value, Secret: e.Type == cache.SecureString})
+	}
+	return items
+}
+
+func secretNames(items []search.Item) []string {
+	var names []string
+	for _, it := range items {
+		if it.Secret {
+			names = append(names, it.Name)
+		}
+	}
+	return names
+}
+
+// loadSecureValues fetches the decrypted values of the named SecureString
+// parameters. They are kept in memory only, never cached on disk.
+func loadSecureValues(ctx context.Context, client ssm.Client, names []string, progress func(string)) (map[string]string, error) {
+	values := make(map[string]string, len(names))
+	// Chunked so progress can be reported; GetParameters batches further.
+	const chunk = 50
+	for i := 0; i < len(names); i += chunk {
+		progress(fmt.Sprintf("Fetching secrets... %d/%d", i, len(names)))
+		params, err := client.GetParameters(ctx, names[i:min(i+chunk, len(names))], true)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range params {
+			values[p.Name] = p.Value
+		}
+	}
+	return values, nil
+}
+
+// loadEntries returns all parameters for the current account and region, from
+// the local cache when present (and refresh is false), otherwise from AWS.
+// SecureString entries carry no value.
+func loadEntries(ctx context.Context, client ssm.Client, refresh bool, progress func(string)) ([]cache.Entry, error) {
 	progress("Resolving AWS account...")
 	accountID, err := client.GetAccountID(ctx)
 	if err != nil {
 		return nil, err
 	}
+	region := client.Region()
 
 	c, err := cache.New()
 	if err != nil {
@@ -505,34 +652,38 @@ func loadKeys(ctx context.Context, client ssm.Client, refresh bool, progress fun
 	}
 
 	if refresh {
-		if err := c.Remove(accountID); err != nil {
+		if err := c.Remove(accountID, region); err != nil {
 			return nil, err
 		}
-	} else if c.Exists(accountID) {
-		return c.Load(accountID)
+	} else if entries, err := c.Load(accountID, region); err == nil {
+		return entries, nil
 	}
 
-	keys, err := fetchAllKeys(ctx, client, progress)
+	entries, err := fetchAllEntries(ctx, client, progress)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.Save(accountID, keys); err != nil {
+	if err := c.Save(accountID, region, entries); err != nil {
 		return nil, err
 	}
-	return keys, nil
+	return entries, nil
 }
 
 // runInteractive launches the TUI and prints the chosen parameter's value.
-func runInteractive(ctx context.Context, client ssm.Client, query, pathPrefix string, refresh, decrypt bool) error {
+func runInteractive(ctx context.Context, client ssm.Client, query, pathPrefix string, scope search.Scope, refresh, decrypt bool) error {
 	p, err := tui.Run(ctx, tui.Options{
 		Client:  client,
 		Prefix:  pathPrefix,
 		Query:   query,
+		Scope:   scope,
 		Decrypt: decrypt,
-		Load: func(ctx context.Context, forceRefresh bool, progress func(string)) ([]string, error) {
-			keys, err := loadKeys(ctx, client, refresh || forceRefresh, progress)
+		Load: func(ctx context.Context, forceRefresh bool, progress func(string)) ([]search.Item, error) {
+			entries, err := loadEntries(ctx, client, refresh || forceRefresh, progress)
 			refresh = false // -r applies to the initial load only
-			return keys, err
+			return toItems(entries, pathPrefix), err
+		},
+		LoadSecure: func(ctx context.Context, names []string, progress func(string)) (map[string]string, error) {
+			return loadSecureValues(ctx, client, names, progress)
 		},
 	})
 	if err != nil {
@@ -555,14 +706,15 @@ func isTerminal(f *os.File) bool {
 	return stat.Mode()&os.ModeCharDevice != 0
 }
 
-// fetchAllKeys lists every parameter name in the account, reporting progress.
-func fetchAllKeys(ctx context.Context, client ssm.Client, progress func(string)) ([]string, error) {
-	const msg = "Fetching parameter names..."
+// fetchAllEntries lists every parameter in the account, reporting progress.
+// SecureString values are dropped; they are never decrypted here.
+func fetchAllEntries(ctx context.Context, client ssm.Client, progress func(string)) ([]cache.Entry, error) {
+	const msg = "Fetching parameters..."
 	progress(msg)
 	allParams, err := client.ListParameters(ctx, ssm.ListOptions{
 		Path:      "/",
 		Recursive: true,
-		Decrypt:   false, // Don't decrypt, we only need names
+		Decrypt:   false, // String values come back in plain text anyway
 		Progress: func(n int) {
 			progress(fmt.Sprintf("%s %d", msg, n))
 		},
@@ -571,22 +723,26 @@ func fetchAllKeys(ctx context.Context, client ssm.Client, progress func(string))
 		return nil, err
 	}
 
-	keys := make([]string, len(allParams))
+	entries := make([]cache.Entry, len(allParams))
 	for i, p := range allParams {
-		keys[i] = p.Name
+		entries[i] = cache.Entry{Name: p.Name, Type: p.Type}
+		if p.Type != cache.SecureString {
+			entries[i].Value = p.Value
+		}
 	}
-	return keys, nil
+	return entries, nil
 }
 
-// listNames lists parameter names under path without values.
-func listNames(ctx context.Context, client ssm.Client, path string) ([]ssm.Parameter, error) {
+// listParams lists parameters under path live from AWS. list/tree only show
+// names and pass decrypt=false; the dump passes the -d setting.
+func listParams(ctx context.Context, client ssm.Client, path string, decrypt bool) ([]ssm.Parameter, error) {
 	const msg = "Listing parameters..."
 	sp := spinner.Start(msg)
 	defer sp.Stop()
 	return client.ListParameters(ctx, ssm.ListOptions{
 		Path:      path,
 		Recursive: true,
-		Decrypt:   false, // list/tree only show names
+		Decrypt:   decrypt,
 		Progress: func(n int) {
 			sp.Update(fmt.Sprintf("%s %d", msg, n))
 		},
@@ -597,13 +753,13 @@ func searchKeysOnly(ctx context.Context, client ssm.Client, terms []string, path
 	sp := spinner.Start("Resolving AWS account...")
 	defer sp.Stop()
 
-	keys, err := loadKeys(ctx, client, refresh, sp.Update)
+	entries, err := loadEntries(ctx, client, refresh, sp.Update)
 	if err != nil {
 		return nil, err
 	}
 
 	// Return as Parameters with only Name set (no value fetch)
-	matchedKeys := search.Filter(search.ByPrefix(keys, pathPrefix), terms)
+	matchedKeys := search.Filter(search.ByPrefix(cache.Names(entries), pathPrefix), terms)
 	params := make([]ssm.Parameter, len(matchedKeys))
 	for i, k := range matchedKeys {
 		params[i] = ssm.Parameter{Name: k}
@@ -621,8 +777,8 @@ func reorderArgs(args []string) []string {
 	for i < len(args) {
 		if strings.HasPrefix(args[i], "-") {
 			flags = append(flags, args[i])
-			// Check if this flag takes a value: -p, -region, -profile
-			if i+1 < len(args) && (args[i] == "-p" || args[i] == "-region" || args[i] == "-profile") {
+			// Check if this flag takes a value: -p, -region, -profile, -o, -in
+			if i+1 < len(args) && (args[i] == "-p" || args[i] == "-region" || args[i] == "-profile" || args[i] == "-o" || args[i] == "-in") {
 				flags = append(flags, args[i+1])
 				i++
 			}

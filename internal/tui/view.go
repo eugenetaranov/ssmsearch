@@ -3,10 +3,13 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+
+	"ssmsearch/internal/search"
 )
 
 func (m model) View() tea.View {
@@ -57,11 +60,16 @@ func (m model) headerLine(w int) string {
 	if m.opts.Prefix != "" && m.opts.Prefix != "/" {
 		left += dim.Render("  " + m.opts.Prefix)
 	}
+	left += dim.Render("  in ") + helpKeySt.Render(m.scope.String())
 	var right string
-	if m.loading {
+	count := dim.Render(fmt.Sprintf("%d/%d", len(m.matches), len(m.items)))
+	switch {
+	case m.loading:
 		right = m.spin.View() + " " + dim.Render(m.loadMsg)
-	} else {
-		right = dim.Render(fmt.Sprintf("%d/%d", len(m.matches), len(m.keys)))
+	case m.secureLoading:
+		right = m.spin.View() + " " + dim.Render(m.secureMsg) + "  " + count
+	default:
+		right = count
 	}
 	gap := w - lipgloss.Width(left) - lipgloss.Width(right)
 	if gap < 1 {
@@ -71,25 +79,97 @@ func (m model) headerLine(w int) string {
 }
 
 func (m model) listLine(idx, w int) string {
-	name := m.matches[idx]
+	it := m.matches[idx]
+	name := it.Name
 	avail := w - 2
-	if lipgloss.Width(name) > avail && avail > 1 {
+
+	// When values are searched, the row also shows an excerpt of the value.
+	var value string
+	nameW := avail
+	if m.scope != search.Keys && avail > 20 {
+		nameW = min(lipgloss.Width(name), avail/2)
+		if it.Secret {
+			value = secretMask
+		} else {
+			value = excerpt(it.Value, m.terms, avail-nameW-2)
+		}
+	}
+
+	if lipgloss.Width(name) > nameW && nameW > 1 {
 		// Keep the tail of long paths; the leaf is the most informative part.
-		name = "…" + name[len(name)-(avail-1):]
+		name = "…" + name[len(name)-(nameW-1):]
 	}
 	if idx == m.cursor {
+		if value != "" {
+			name += "  " + value
+		}
 		return selSt.Render("▌ " + padRight(name, avail))
 	}
-	return "  " + highlight(name, m.terms)
+
+	nameTerms := m.terms
+	if m.scope == search.Values {
+		nameTerms = nil // names are not searched in this scope
+	}
+	line := "  " + highlight(name, nameTerms, plainSt)
+	if value != "" {
+		line += "  " + highlight(value, m.terms, dim)
+	}
+	return line
 }
 
-// highlight emphasises every occurrence of the search terms in name.
-// SSM names are ASCII, so byte offsets are safe to use.
-func highlight(name string, terms []string) string {
-	if len(terms) == 0 {
-		return name
+const secretMask = "••••••••"
+
+// excerpt returns a single-line window of at most w cells of value, positioned
+// so the first match of any term is visible.
+func excerpt(value string, terms []string, w int) string {
+	if w < 1 {
+		return ""
 	}
+	value = strings.Join(strings.Fields(sanitize(value)), " ")
+	runes := []rune(value)
+	if len(runes) <= w {
+		return ansi.Truncate(value, w, "…")
+	}
+
+	// Find the earliest match, as a rune offset.
+	first := -1
+	lower := strings.ToLower(value)
+	if len(lower) == len(value) {
+		for _, t := range terms {
+			if t == "" {
+				continue
+			}
+			if i := strings.Index(lower, strings.ToLower(t)); i >= 0 && (first < 0 || i < first) {
+				first = i
+			}
+		}
+	}
+	start := 0
+	if first > 0 {
+		// Leave some context before the match.
+		start = max(0, utf8.RuneCountInString(value[:first])-w/3)
+		start = min(start, len(runes)-w)
+	}
+
+	out := runes[start:min(start+w, len(runes))]
+	if start > 0 {
+		out[0] = '…'
+	}
+	if start+w < len(runes) {
+		out[len(out)-1] = '…'
+	}
+	return ansi.Truncate(string(out), w, "…")
+}
+
+// highlight emphasises every occurrence of the search terms in s, rendering
+// the rest with base.
+func highlight(s string, terms []string, base lipgloss.Style) string {
+	name := s
 	lower := strings.ToLower(name)
+	if len(terms) == 0 || len(lower) != len(name) {
+		// No terms, or lowercasing changed byte offsets (rare non-ASCII).
+		return base.Render(name)
+	}
 	mark := make([]bool, len(name))
 	for _, t := range terms {
 		t = strings.ToLower(t)
@@ -117,7 +197,7 @@ func highlight(name string, terms []string) string {
 		if mark[i] {
 			b.WriteString(matchSt.Render(name[i:j]))
 		} else {
-			b.WriteString(name[i:j])
+			b.WriteString(base.Render(name[i:j]))
 		}
 		i = j
 	}
@@ -173,6 +253,7 @@ func (m model) footerLine(w int) string {
 	}
 	help := []struct{ key, desc string }{
 		{"↑↓", "move"},
+		{"tab", "keys/values/both"},
 		{"enter", "print value"},
 		{"ctrl+y", "copy"},
 		{"ctrl+r", "refresh"},
